@@ -1,5 +1,6 @@
-# Build outputs
+# Build & temporary outputs
 build/
+_tmp/
 *.exe
 *.obj
 *.pdb
@@ -18,4 +19,8 @@ build/
 *.key
 *.log
 config.ini
+custom_headers.txt
+custom_body.txt
+headers_*.txt
+body_*.txt
 voicemeeter*.xml

@@ -26,8 +26,9 @@ std::vector<AudioDeviceInfo> EnumerateOutputDevices();
 VirtualMicStatus DetectVirtualMicStatus();
 std::wstring ResolveTargetDeviceId(const std::wstring& preferredId, const std::wstring& preferredName, std::wstring* resolvedNameOut = nullptr);
 
-bool PlayWavBytes(
-    const std::vector<uint8_t>& wavData,
+// Plays WAV (fast path) or MP3/AAC/M4A/FLAC/WMA (via built-in Windows Media Foundation).
+bool PlayAudioBytes(
+    const std::vector<uint8_t>& audioData,
     const std::wstring& targetDeviceId,
     bool localMonitor,
     const std::atomic<bool>& cancelFlag,

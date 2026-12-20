@@ -1,41 +1,41 @@
 # Game Voice TTS (Windows 原生极简版)
 
-纯原生 **C++17 + Win32 API + WASAPI + WinHTTP** 编写的游戏语音 TTS 工具：
+纯原生 **C++17 + Win32 API + WASAPI + Media Foundation + WinHTTP** 编写的游戏语音 TTS 工具：
 
-- **极致轻量**：单文件 `GameVoiceTts.exe` 仅 **~367 KB**，无 .NET/Electron/WPF 依赖，后台私有内存仅 **~2.2 MB**、空闲 CPU 0%、零 DirectX/GPU 占用。
+- **极致轻量**：单文件 `GameVoiceTts.exe` 仅 **~425 KB**，零 .NET / VC++ 运行库依赖，后台私有内存仅 **~2–3 MB**、空闲 CPU 0%、零 DirectX/GPU 占用。
 - **专为全屏/无边框 FPS 游戏设计**：默认 `Alt+T` 全局呼出（可切换 `Ctrl+Alt+T` / `F8` / `F9` / `Alt+S` / `Ctrl+Shift+Space`），输入回车后立即隐藏并自动将焦点还给游戏窗口。
-- **完整 Fish Audio 控制**：支持在线搜索 Fish Audio 音色库（中文女声 / 中文男声 / 热门 / 我的音色）、粘贴任意 `fish.audio` 链接或 `reference_id`、常用音色一键切换、语速（`0.5x–2.0x`）、音量增益（`-15 dB ~ +15 dB`）、延迟模式（`balanced` / `normal`）、模型选择（默认免费 `s3-pro-free`）与一键试听。
-- **虚拟麦克风路由 + 本地监听**：基于 WASAPI 完整设备名枚举，自动识别虚拟声卡（`CABLE Input` / `VoiceMeeter`），并支持「同时在默认耳机本地监听」。
+- **多引擎一级直选（托盘 / 设置一键切换，各引擎独立保存配置与加密 API Key）**：
+  1. **Fish Audio**：完整保留内置音色库搜索（中文女声 / 中文男声 / 热门 / 我的音色）、常用音色一键切换、语速、音量增益、延迟模式与 `s3-pro-free` 等模型。
+  2. **微软 Edge TTS（免费免 Key）**：原生 WinHTTP WebSocket 实现（内置 v2 `Sec-MS-GEC` 校验与自动时钟校准），开箱即用晓晓/云希/晓伊/云健/东北话/陕西话/粤语/英文等自然男女声，支持语速、音调、音量微调。
+  3. **硅基流动 SiliconFlow（CosyVoice2）** / **OpenAI & One-API 兼容中转** / **MiniMax T2A v2** / **ElevenLabs** / **本地 TTS 网关（Kokoro/CosyVoice，免 Key）** / **自定义 HTTP 接口**：
+     - 顶部下拉框直接选择即可自动加载对应配置，无需二次选模板；支持自定义 URL（`http://` / `https://`）、请求方式（`POST` / `GET`）、请求头与请求体模板（变量 `{{text}}`、`{{voice}}`、`{{model}}`、`{{speed}}`、`{{api_key}}`）。
+     - **智能响应音频自动检测**：既支持直接返回二进制音频（WAV / MP3 / AAC / FLAC / M4A，基于 Windows 自带 Media Foundation 原生解码），也支持自动检测 JSON 中的 **Base64 音频**、**Hex 编码音频（如 MiniMax）**、**Data URI** 及 **音频下载 URL**，并支持手动指定 JSON 点路径（如 `data.audio`）。
+- **虚拟麦克风路由 + 本地监听**：基于 WASAPI 完整设备名枚举，自动优先识别虚拟声卡（`Voicemeeter Input` / `CABLE Input`），并支持「同时在默认耳机本地监听」。
 
 ---
 
 ## 如何让语音频道里的朋友听到？（虚拟麦克风原理）
 
-Windows 系统出于硬件与安全架构限制，**不允许任何普通软件直接向物理麦克风写入声音**，因此程序“输出设备”里看到的都是播放端（Playback）。
+Windows 系统不允许普通软件直接向物理麦克风写入声音，需通过免费虚拟声卡将 TTS 输出桥接到虚拟麦克风：
 
-要把 TTS 语音送进 Discord / KOOK / YY / Steam / 游戏语音频道，需要一条**虚拟音频线缆**（免费且广泛使用的驱动，如 **VB-CABLE** 或 **VoiceMeeter**）：
-
-1. 安装免费虚拟声卡 [VB-CABLE](https://vb-audio.com/Cable/)（安装后重启或重新打开本程序设置）。
-2. 在本软件「设置 → 输出设备」中选择 **`[虚拟声卡·推荐] CABLE Input (VB-Audio Virtual Cable)`**（默认“自动”模式也会优先选择它）。
-3. 在语音软件或游戏内，把 **麦克风（输入设备）** 选择为 **`CABLE Output (VB-Audio Virtual Cable)`**。
-4. 如需自己也听到播报声，勾选「同时在系统默认耳机本地监听」即可。
-5. 若想**同时保留真麦克风说话 + TTS 说话**，推荐使用同厂免费的 **VoiceMeeter** 将物理麦克风和虚拟输入混音到同一个虚拟麦克风输出。
+- **方案 A（纯打字，最简单）**：安装 [VB-CABLE](https://vb-audio.com/Cable/) → 本软件输出选 `CABLE Input` → 语音软件/游戏麦克风选 `CABLE Output`。
+- **方案 B（真麦克风 + TTS 混音，推荐）**：安装 **VoiceMeeter** → Hardware Input 1 选物理麦克风（开 `B`、关 `A`）、Virtual Input 保持开 `B`、Hardware Out A1 选 MME 耳机 → 本软件输出选 `Voicemeeter Input` → 语音软件麦克风选 `Voicemeeter Out B1`。
 
 ---
 
 ## 构建
 
-需要 Visual Studio 2022（MSVC x64 + Windows 10/11 SDK），直接双击或运行：
+需要 Visual Studio 2022（MSVC x64 + Windows 10/11 SDK），直接运行：
 
 ```cmd
 build.bat
 ```
 
-编译产物为根目录下的独立单文件 `GameVoiceTts.exe`（静态链接 CRT `/MT`，内置 ComCtl32 v6 清单，无需任何外部 DLL）。
+编译产物为独立单文件 `GameVoiceTts.exe`（静态链接 CRT `/MT`，内置 ComCtl32 v6 清单，仅依赖 Windows 系统自带 DLL）。
 
 ---
 
 ## 隐私与安全
 
-- API Key 使用 Windows DPAPI（`CryptProtectData`）按当前 Windows 用户加密存储于 `%LOCALAPPDATA%\GameVoiceTts\api.key`。
-- 仅调用标准 Windows 用户态 API（`RegisterHotKey`、`WinHTTP`、`WASAPI`、`Shell_NotifyIconW`），不读写任何游戏内存、不注入 DLL、不 Hook 图形接口、不模拟键鼠输入。
+- Fish Audio Key 与自定义接口 Key 分别通过 Windows DPAPI（`CryptProtectData`）按当前 Windows 用户加密存储于 `%LOCALAPPDATA%\GameVoiceTts\`。
+- 仅调用标准 Windows 用户态 API（`RegisterHotKey`、`WinHTTP`、`WASAPI`、`Media Foundation`、`Shell_NotifyIconW`），不读写游戏内存、不注入 DLL、不 Hook 图形接口、不模拟键鼠输入。

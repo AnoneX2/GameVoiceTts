@@ -1,5 +1,7 @@
 #include "audio.h"
 #include "config.h"
+#include "custom_tts.h"
+#include "edge_tts.h"
 #include "fish_api.h"
 #include "json_mini.h"
 #include "settings_dialog.h"
@@ -45,6 +47,7 @@ constexpr UINT IDM_SHOW = 3001;
 constexpr UINT IDM_SETTINGS = 3002;
 constexpr UINT IDM_TOGGLE_MONITOR = 3003;
 constexpr UINT IDM_EXIT = 3004;
+constexpr UINT IDM_PROVIDER_BASE = 3050;
 constexpr UINT IDM_VOICE_DEFAULT = 3100;
 constexpr UINT IDM_VOICE_BASE = 3101;
 constexpr UINT IDM_DEVICE_AUTO = 3200;
@@ -102,6 +105,7 @@ struct AppState {
     AppConfig cfg;
     std::wstring statusText;
     std::vector<AudioDeviceInfo> cachedMenuDevices;
+    std::vector<SavedVoice> cachedMenuVoices; // active provider's tray voice switcher list
 
     // Async TTS Worker Queue
     std::mutex cfgMtx;
@@ -147,10 +151,34 @@ std::wstring BuildDefaultStatus(const AppState* app) {
 }
 
 std::wstring BuildVoiceBadge(const AppState* app) {
-    wchar_t buf[128];
-    std::wstring name = app->cfg.voiceName.empty() ? L"默认音色" : app->cfg.voiceName;
-    if (name.size() > 14) name = name.substr(0, 14) + L"…";
-    std::swprintf(buf, 128, L"%s · %.1fx", name.c_str(), app->cfg.speed);
+    wchar_t buf[160];
+    const auto& pOpt = FindProviderOption(app->cfg.provider);
+    if (app->cfg.provider == L"fish") {
+        std::wstring name = app->cfg.voiceName.empty() ? L"默认音色" : app->cfg.voiceName;
+        if (name.size() > 14) name = name.substr(0, 14) + L"…";
+        std::swprintf(buf, 160, L"Fish · %s · %.1fx", name.c_str(), app->cfg.speed);
+        return buf;
+    }
+    if (app->cfg.provider == L"edge") {
+        std::wstring label = app->cfg.edgeVoice;
+        for (const auto& ev : kEdgeVoiceOptions) {
+            if (_wcsicmp(ev.shortName, app->cfg.edgeVoice.c_str()) == 0) {
+                std::wstring full = ev.label;
+                size_t paren = full.find(L'（');
+                label = (paren != std::wstring::npos) ? full.substr(0, paren) : full;
+                break;
+            }
+        }
+        if (label.size() > 12) label = label.substr(0, 12) + L"…";
+        std::swprintf(buf, 160, L"微软Edge · %s · %.1fx", label.c_str(), app->cfg.speed);
+        return buf;
+    }
+    const auto& prof = GetActiveHttpProfile(app->cfg, app->cfg.provider);
+    std::wstring v = prof.voice.empty() ? pOpt.shortName : prof.voice;
+    size_t colon = v.rfind(L':');
+    if (colon != std::wstring::npos && colon + 1 < v.size()) v = v.substr(colon + 1);
+    if (v.size() > 12) v = v.substr(0, 12) + L"…";
+    std::swprintf(buf, 160, L"%s · %s · %.1fx", pOpt.shortName, v.c_str(), app->cfg.speed);
     return buf;
 }
 
@@ -247,10 +275,20 @@ void EnqueueCurrentText(AppState* app) {
 
     if (text.empty()) return;
 
-    if (ReadApiKey().empty()) {
-        app->statusText = L"请先点击右上角 ⚙ 或右键托盘设置 API Key";
-        ShowTrayBalloonNow(app, L"Game Voice TTS", app->statusText, NIIF_WARNING);
-        return;
+    const auto& pOpt = FindProviderOption(app->cfg.provider);
+    if (app->cfg.provider == L"fish") {
+        if (ReadApiKey().empty()) {
+            app->statusText = L"请先点击右上角 ⚙ 或右键托盘设置 Fish Audio API Key";
+            ShowTrayBalloonNow(app, L"Game Voice TTS", app->statusText, NIIF_WARNING);
+            return;
+        }
+    } else if (pOpt.isHttpTemplate) {
+        const auto& prof = GetActiveHttpProfile(app->cfg, app->cfg.provider);
+        if (TrimWide(prof.url).empty()) {
+            app->statusText = L"请先点击右上角 ⚙ 填写接口 URL";
+            ShowTrayBalloonNow(app, L"Game Voice TTS", app->statusText, NIIF_WARNING);
+            return;
+        }
     }
 
     {
@@ -298,12 +336,20 @@ void WorkerLoop(AppState* app) {
             std::lock_guard<std::mutex> lk(app->cfgMtx);
             cfgCopy = app->cfg;
         }
-        std::wstring apiKey = ReadApiKey();
 
         PostStatus(L"正在生成语音…");
-        std::vector<uint8_t> wav;
+        std::vector<uint8_t> audioBytes;
         std::wstring err;
-        if (!SynthesizeFishAudioWav(apiKey, cfgCopy, text, wav, err)) {
+        bool synthOk = false;
+        if (cfgCopy.provider == L"fish") {
+            synthOk = SynthesizeFishAudioWav(ReadApiKey(), cfgCopy, text, audioBytes, err);
+        } else if (cfgCopy.provider == L"edge") {
+            synthOk = SynthesizeEdgeTtsMp3(cfgCopy.edgeVoice, cfgCopy.speed, cfgCopy.edgePitchHz, cfgCopy.edgeVolumePct, text, audioBytes, err);
+        } else {
+            const auto& prof = GetActiveHttpProfile(cfgCopy, cfgCopy.provider);
+            synthOk = SynthesizeCustomHttpAudio(ReadProviderApiKey(cfgCopy.provider), prof, cfgCopy.speed, text, audioBytes, err);
+        }
+        if (!synthOk) {
             LogError(L"TTS 合成失败: " + err);
             PostStatus(L"失败：" + err);
             PostBalloon(L"Game Voice TTS", L"合成失败：" + err, NIIF_ERROR);
@@ -314,7 +360,7 @@ void WorkerLoop(AppState* app) {
         std::wstring deviceId = ResolveTargetDeviceId(cfgCopy.outputDeviceId, cfgCopy.outputDeviceName, &resolvedName);
         PostStatus(L"正在播放 → " + resolvedName);
 
-        if (!PlayWavBytes(wav, deviceId, cfgCopy.localMonitor, app->shuttingDown, err)) {
+        if (!PlayAudioBytes(audioBytes, deviceId, cfgCopy.localMonitor, app->shuttingDown, err)) {
             if (!app->shuttingDown.load()) {
                 LogError(L"音频播放失败: " + err);
                 PostStatus(L"播放失败：" + err);
@@ -430,15 +476,83 @@ void ShowTrayContextMenu(AppState* app) {
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"声音与音频路由设置…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    // Quick voice switcher submenu
-    HMENU voiceSub = CreatePopupMenu();
-    AppendMenuW(voiceSub, MF_STRING | (app->cfg.referenceId.empty() ? MF_CHECKED : 0), IDM_VOICE_DEFAULT, L"默认音色");
-    for (size_t i = 0; i < app->cfg.recentVoices.size(); ++i) {
-        const auto& v = app->cfg.recentVoices[i];
-        UINT flags = MF_STRING | (_wcsicmp(v.id.c_str(), app->cfg.referenceId.c_str()) == 0 ? MF_CHECKED : 0);
-        AppendMenuW(voiceSub, flags, IDM_VOICE_BASE + (UINT)i, v.name.c_str());
+    // Quick TTS provider switcher submenu (all 8 providers directly!)
+    HMENU provSub = CreatePopupMenu();
+    constexpr size_t provCount = sizeof(kProviderOptions) / sizeof(kProviderOptions[0]);
+    for (size_t i = 0; i < provCount; ++i) {
+        UINT flags = MF_STRING | (_wcsicmp(kProviderOptions[i].id, app->cfg.provider.c_str()) == 0 ? MF_CHECKED : 0);
+        AppendMenuW(provSub, flags, IDM_PROVIDER_BASE + (UINT)i, kProviderOptions[i].displayName);
     }
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)voiceSub, L"常用音色切换");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)provSub, L"TTS 引擎切换");
+
+    // Quick voice switcher submenu (adapts automatically to the active TTS engine!)
+    app->cachedMenuVoices.clear();
+    HMENU voiceSub = CreatePopupMenu();
+    if (app->cfg.provider == L"fish") {
+        AppendMenuW(voiceSub, MF_STRING | (app->cfg.referenceId.empty() ? MF_CHECKED : 0), IDM_VOICE_DEFAULT, L"默认音色");
+        for (size_t i = 0; i < app->cfg.recentVoices.size(); ++i) {
+            const auto& v = app->cfg.recentVoices[i];
+            app->cachedMenuVoices.push_back(v);
+            UINT flags = MF_STRING | (_wcsicmp(v.id.c_str(), app->cfg.referenceId.c_str()) == 0 ? MF_CHECKED : 0);
+            AppendMenuW(voiceSub, flags, IDM_VOICE_BASE + (UINT)i, v.name.c_str());
+        }
+    } else if (app->cfg.provider == L"edge") {
+        bool matchedCurrent = false;
+        for (const auto& ev : kEdgeVoiceOptions) {
+            bool cur = (_wcsicmp(ev.shortName, app->cfg.edgeVoice.c_str()) == 0);
+            if (cur) matchedCurrent = true;
+            UINT idx = (UINT)app->cachedMenuVoices.size();
+            app->cachedMenuVoices.push_back({ ev.shortName, ev.label });
+            AppendMenuW(voiceSub, MF_STRING | (cur ? MF_CHECKED : 0), IDM_VOICE_BASE + idx, ev.label);
+        }
+        if (!matchedCurrent && !app->cfg.edgeVoice.empty()) {
+            UINT idx = (UINT)app->cachedMenuVoices.size();
+            app->cachedMenuVoices.push_back({ app->cfg.edgeVoice, app->cfg.edgeVoice });
+            AppendMenuW(voiceSub, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(voiceSub, MF_STRING | MF_CHECKED, IDM_VOICE_BASE + idx, app->cfg.edgeVoice.c_str());
+        }
+    } else {
+        const auto& prof = GetActiveHttpProfile(app->cfg, app->cfg.provider);
+        auto builtins = GetBuiltinVoicesForProvider(app->cfg.provider);
+        auto alreadyAdded = [&](const std::wstring& val) {
+            for (const auto& x : app->cachedMenuVoices) {
+                if (_wcsicmp(x.id.c_str(), val.c_str()) == 0) return true;
+            }
+            return false;
+        };
+        for (const auto& b : builtins) {
+            UINT idx = (UINT)app->cachedMenuVoices.size();
+            app->cachedMenuVoices.push_back({ b.value, b.label });
+            bool cur = (_wcsicmp(b.value, prof.voice.c_str()) == 0);
+            AppendMenuW(voiceSub, MF_STRING | (cur ? MF_CHECKED : 0), IDM_VOICE_BASE + idx, b.label);
+        }
+        bool addedCustomSep = false;
+        for (const auto& rv : prof.recentVoices) {
+            if (alreadyAdded(rv)) continue;
+            if (!builtins.empty() && !addedCustomSep) {
+                AppendMenuW(voiceSub, MF_SEPARATOR, 0, nullptr);
+                addedCustomSep = true;
+            }
+            UINT idx = (UINT)app->cachedMenuVoices.size();
+            app->cachedMenuVoices.push_back({ rv, rv });
+            bool cur = (_wcsicmp(rv.c_str(), prof.voice.c_str()) == 0);
+            AppendMenuW(voiceSub, MF_STRING | (cur ? MF_CHECKED : 0), IDM_VOICE_BASE + idx, rv.c_str());
+        }
+        if (!prof.voice.empty() && !alreadyAdded(prof.voice)) {
+            if (!app->cachedMenuVoices.empty() && !addedCustomSep) {
+                AppendMenuW(voiceSub, MF_SEPARATOR, 0, nullptr);
+            }
+            UINT idx = (UINT)app->cachedMenuVoices.size();
+            app->cachedMenuVoices.push_back({ prof.voice, prof.voice });
+            AppendMenuW(voiceSub, MF_STRING | MF_CHECKED, IDM_VOICE_BASE + idx, prof.voice.c_str());
+        }
+        if (app->cachedMenuVoices.empty()) {
+            AppendMenuW(voiceSub, MF_STRING | MF_GRAYED, 0, L"（请在设置中填写音色名）");
+        }
+    }
+    const auto& curProv = FindProviderOption(app->cfg.provider);
+    std::wstring voiceMenuTitle = std::wstring(L"常用音色切换（") + curProv.shortName + L"）";
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)voiceSub, voiceMenuTitle.c_str());
 
     // Output device submenu
     app->cachedMenuDevices = EnumerateOutputDevices();
@@ -490,6 +604,17 @@ void ShowTrayContextMenu(AppState* app) {
             NIIF_INFO);
     } else if (cmd == IDM_EXIT) {
         DestroyWindow(app->hwnd);
+    } else if (cmd >= IDM_PROVIDER_BASE && cmd < IDM_PROVIDER_BASE + provCount) {
+        const auto& chosen = kProviderOptions[cmd - IDM_PROVIDER_BASE];
+        {
+            std::lock_guard<std::mutex> lk(app->cfgMtx);
+            app->cfg.provider = chosen.id;
+        }
+        SaveConfig(app->cfg);
+        InvalidateRect(app->hwnd, nullptr, FALSE);
+        ShowTrayBalloonNow(app, L"Game Voice TTS",
+            std::wstring(L"已切换 TTS 引擎：") + chosen.shortName,
+            NIIF_INFO);
     } else if (cmd == IDM_VOICE_DEFAULT) {
         {
             std::lock_guard<std::mutex> lk(app->cfgMtx);
@@ -498,15 +623,25 @@ void ShowTrayContextMenu(AppState* app) {
         }
         SaveConfig(app->cfg);
         InvalidateRect(app->hwnd, nullptr, FALSE);
-    } else if (cmd >= IDM_VOICE_BASE && cmd < IDM_VOICE_BASE + app->cfg.recentVoices.size()) {
+    } else if (cmd >= IDM_VOICE_BASE && cmd < IDM_VOICE_BASE + app->cachedMenuVoices.size()) {
+        const auto& v = app->cachedMenuVoices[cmd - IDM_VOICE_BASE];
         {
             std::lock_guard<std::mutex> lk(app->cfgMtx);
-            const auto& v = app->cfg.recentVoices[cmd - IDM_VOICE_BASE];
-            app->cfg.referenceId = v.id;
-            app->cfg.voiceName = v.name;
+            if (app->cfg.provider == L"fish") {
+                app->cfg.referenceId = v.id;
+                app->cfg.voiceName = v.name;
+            } else if (app->cfg.provider == L"edge") {
+                app->cfg.edgeVoice = v.id;
+            } else {
+                auto& prof = app->cfg.httpProfiles[app->cfg.provider];
+                if (prof.url.empty()) prof = GetDefaultHttpProfile(app->cfg.provider);
+                prof.voice = v.id;
+                AddRecentHttpVoice(prof, v.id);
+            }
         }
         SaveConfig(app->cfg);
         InvalidateRect(app->hwnd, nullptr, FALSE);
+        ShowTrayBalloonNow(app, L"Game Voice TTS", L"已切换音色：" + v.name, NIIF_INFO);
     } else if (cmd == IDM_DEVICE_AUTO) {
         {
             std::lock_guard<std::mutex> lk(app->cfgMtx);

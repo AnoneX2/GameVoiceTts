@@ -4,7 +4,11 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <propvarutil.h>
+#include <shlwapi.h>
 #include <algorithm>
 #include <cstring>
 #include <cwctype>
@@ -92,19 +96,15 @@ std::wstring GetDeviceIdString(IMMDevice* dev) {
     return out;
 }
 
-struct ParsedWav {
+struct ParsedPcm {
     WAVEFORMATEX wfx{};
     const uint8_t* pcmData = nullptr;
     size_t pcmSize = 0;
 };
 
-bool ParseWav(const std::vector<uint8_t>& bytes, ParsedWav& out, std::wstring& errOut) {
-    if (bytes.size() < 44) {
-        errOut = L"音频数据过短，不是有效的 WAV 文件";
-        return false;
-    }
+bool TryParsePcmWav(const std::vector<uint8_t>& bytes, ParsedPcm& out) {
+    if (bytes.size() < 44) return false;
     if (std::memcmp(bytes.data(), "RIFF", 4) != 0 || std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
-        errOut = L"返回的音频不是 WAV 格式";
         return false;
     }
 
@@ -119,20 +119,20 @@ bool ParseWav(const std::vector<uint8_t>& bytes, ParsedWav& out, std::wstring& e
         pos += 8;
 
         if (std::memcmp(id, "fmt ", 4) == 0) {
-            if (chunkSize < 16 || pos + 16 > bytes.size()) {
-                errOut = L"WAV fmt 头损坏";
-                return false;
-            }
+            if (chunkSize < 16 || pos + 16 > bytes.size()) return false;
             std::memset(&out.wfx, 0, sizeof(out.wfx));
             size_t copyLen = std::min<size_t>(chunkSize, sizeof(WAVEFORMATEX));
             if (pos + copyLen > bytes.size()) copyLen = bytes.size() - pos;
             std::memcpy(&out.wfx, bytes.data() + pos, copyLen);
             out.wfx.cbSize = 0;
             if (out.wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE && chunkSize >= 40 && pos + 40 <= bytes.size()) {
-                // SubFormat GUID first 2 bytes give the real format tag (1 = PCM, 3 = IEEE float)
                 uint16_t subTag = 0;
                 std::memcpy(&subTag, bytes.data() + pos + 24, 2);
                 out.wfx.wFormatTag = subTag;
+            }
+            // Only handle uncompressed PCM (1) or IEEE float (3) on the fast path
+            if (out.wfx.wFormatTag != WAVE_FORMAT_PCM && out.wfx.wFormatTag != WAVE_FORMAT_IEEE_FLOAT) {
+                return false;
             }
             if (out.wfx.nBlockAlign == 0 && out.wfx.nChannels > 0 && out.wfx.wBitsPerSample > 0) {
                 out.wfx.nBlockAlign = (WORD)(out.wfx.nChannels * (out.wfx.wBitsPerSample / 8));
@@ -157,15 +157,165 @@ bool ParseWav(const std::vector<uint8_t>& bytes, ParsedWav& out, std::wstring& e
         pos += chunkSize + (chunkSize & 1u);
     }
 
-    if (!hasFmt || !hasData || out.pcmSize == 0 || out.wfx.nBlockAlign == 0) {
-        errOut = L"WAV 数据段缺失或格式不支持";
+    return hasFmt && hasData && out.pcmSize > 0 && out.wfx.nBlockAlign > 0;
+}
+
+void GuessMediaFoundationHint(const std::vector<uint8_t>& bytes, const wchar_t*& originName, const wchar_t*& mimeType) {
+    originName = L"audio.mp3";
+    mimeType = L"audio/mpeg";
+    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 && std::memcmp(bytes.data() + 8, "WAVE", 4) == 0) {
+        originName = L"audio.wav";
+        mimeType = L"audio/wav";
+    } else if (bytes.size() >= 4 && std::memcmp(bytes.data(), "fLaC", 4) == 0) {
+        originName = L"audio.flac";
+        mimeType = L"audio/flac";
+    } else if (bytes.size() >= 8 && std::memcmp(bytes.data() + 4, "ftyp", 4) == 0) {
+        originName = L"audio.m4a";
+        mimeType = L"audio/mp4";
+    } else if (bytes.size() >= 4 && std::memcmp(bytes.data(), "OggS", 4) == 0) {
+        originName = L"audio.ogg";
+        mimeType = L"audio/ogg";
+    } else if (bytes.size() >= 2 && bytes[0] == 0xFF && ((bytes[1] & 0xF6) == 0xF0)) {
+        originName = L"audio.aac";
+        mimeType = L"audio/aac";
+    }
+}
+
+bool DecodeWithMediaFoundation(
+    const std::vector<uint8_t>& audioData,
+    std::vector<uint8_t>& pcmStorage,
+    WAVEFORMATEX& wfxOut,
+    std::wstring& errOut) {
+
+    ComInit com;
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(hr)) {
+        errOut = L"初始化 Windows Media Foundation 解码器失败";
+        return false;
+    }
+
+    struct MfGuard {
+        ~MfGuard() { MFShutdown(); }
+    } mfGuard;
+
+    IStream* memStream = SHCreateMemStream(audioData.data(), (UINT)audioData.size());
+    if (!memStream) {
+        errOut = L"创建内存音频流失败";
+        return false;
+    }
+
+    IMFByteStream* mfStream = nullptr;
+    hr = MFCreateMFByteStreamOnStream(memStream, &mfStream);
+    memStream->Release();
+    if (FAILED(hr) || !mfStream) {
+        errOut = L"创建 Media Foundation 字节流失败";
+        return false;
+    }
+
+    // Hint file extension / MIME type so MF picks the right demuxer even for headerless MP3
+    IMFAttributes* bsAttr = nullptr;
+    if (SUCCEEDED(mfStream->QueryInterface(IID_PPV_ARGS(&bsAttr))) && bsAttr) {
+        const wchar_t* originName = nullptr;
+        const wchar_t* mimeType = nullptr;
+        GuessMediaFoundationHint(audioData, originName, mimeType);
+        bsAttr->SetString(MF_BYTESTREAM_ORIGIN_NAME, originName);
+        bsAttr->SetString(MF_BYTESTREAM_CONTENT_TYPE, mimeType);
+        bsAttr->Release();
+    }
+
+    IMFSourceReader* reader = nullptr;
+    hr = MFCreateSourceReaderFromByteStream(mfStream, nullptr, &reader);
+    mfStream->Release();
+    if (FAILED(hr) || !reader) {
+        errOut = L"无法解码该音频格式（Media Foundation 不支持或数据已损坏）";
+        return false;
+    }
+
+    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+
+    IMFMediaType* partialType = nullptr;
+    hr = MFCreateMediaType(&partialType);
+    if (SUCCEEDED(hr) && partialType) {
+        partialType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        partialType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, partialType);
+        partialType->Release();
+    }
+    if (FAILED(hr)) {
+        reader->Release();
+        errOut = L"配置 PCM 解码输出格式失败";
+        return false;
+    }
+
+    IMFMediaType* actualType = nullptr;
+    hr = reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, &actualType);
+    if (FAILED(hr) || !actualType) {
+        reader->Release();
+        errOut = L"读取解码后音频格式失败";
+        return false;
+    }
+
+    WAVEFORMATEX* mfWfx = nullptr;
+    UINT32 cbWfx = 0;
+    hr = MFCreateWaveFormatExFromMFMediaType(actualType, &mfWfx, &cbWfx);
+    actualType->Release();
+    if (FAILED(hr) || !mfWfx) {
+        reader->Release();
+        errOut = L"转换解码音频 WAVEFORMATEX 失败";
+        return false;
+    }
+
+    std::memset(&wfxOut, 0, sizeof(wfxOut));
+    std::memcpy(&wfxOut, mfWfx, std::min<size_t>(cbWfx, sizeof(WAVEFORMATEX)));
+    wfxOut.cbSize = 0;
+    if (wfxOut.wFormatTag == WAVE_FORMAT_EXTENSIBLE && cbWfx >= 40) {
+        uint16_t subTag = 0;
+        std::memcpy(&subTag, reinterpret_cast<const uint8_t*>(mfWfx) + 24, 2);
+        wfxOut.wFormatTag = subTag;
+    }
+    CoTaskMemFree(mfWfx);
+
+    pcmStorage.clear();
+    pcmStorage.reserve(audioData.size() * 6);
+
+    while (true) {
+        DWORD streamFlags = 0;
+        IMFSample* sample = nullptr;
+        hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &streamFlags, nullptr, &sample);
+        if (FAILED(hr)) {
+            if (sample) sample->Release();
+            break;
+        }
+        if (sample) {
+            IMFMediaBuffer* buf = nullptr;
+            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                BYTE* pAudio = nullptr;
+                DWORD cbData = 0;
+                if (SUCCEEDED(buf->Lock(&pAudio, nullptr, &cbData)) && pAudio && cbData > 0) {
+                    size_t oldSz = pcmStorage.size();
+                    pcmStorage.resize(oldSz + cbData);
+                    std::memcpy(pcmStorage.data() + oldSz, pAudio, cbData);
+                    buf->Unlock();
+                }
+                buf->Release();
+            }
+            sample->Release();
+        }
+        if (streamFlags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+    }
+
+    reader->Release();
+
+    if (pcmStorage.empty() || wfxOut.nBlockAlign == 0) {
+        errOut = L"解码后的音频数据为空";
         return false;
     }
     return true;
 }
 
-bool PlayParsedWavToDevice(
-    const ParsedWav& wav,
+bool PlayParsedPcmToDevice(
+    const ParsedPcm& pcm,
     const std::wstring& deviceId,
     const std::atomic<bool>& cancelFlag,
     std::wstring& errOut) {
@@ -203,10 +353,10 @@ bool PlayParsedWavToDevice(
 
     DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     REFERENCE_TIME hnsDuration = 1000000; // 100ms buffer
-    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hnsDuration, 0, &wav.wfx, nullptr);
+    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hnsDuration, 0, &pcm.wfx, nullptr);
     if (FAILED(hr)) {
         client->Release();
-        errOut = L"音频设备不支持该 WAV 采样格式 (HRESULT 0x" + std::to_wstring((uint32_t)hr) + L")";
+        errOut = L"音频设备不支持该采样格式 (HRESULT 0x" + std::to_wstring((uint32_t)hr) + L")";
         return false;
     }
 
@@ -230,19 +380,18 @@ bool PlayParsedWavToDevice(
         return false;
     }
 
-    size_t totalFrames = wav.pcmSize / wav.wfx.nBlockAlign;
+    size_t totalFrames = pcm.pcmSize / pcm.wfx.nBlockAlign;
     size_t frameOffset = 0;
 
-    // Pre-fill buffer
     BYTE* pData = nullptr;
     if (SUCCEEDED(render->GetBuffer(bufferFrameCount, &pData))) {
         size_t framesToCopy = std::min<size_t>(bufferFrameCount, totalFrames);
         if (framesToCopy > 0) {
-            std::memcpy(pData, wav.pcmData, framesToCopy * wav.wfx.nBlockAlign);
+            std::memcpy(pData, pcm.pcmData, framesToCopy * pcm.wfx.nBlockAlign);
             frameOffset += framesToCopy;
         }
         if (framesToCopy < bufferFrameCount) {
-            std::memset(pData + framesToCopy * wav.wfx.nBlockAlign, 0, (bufferFrameCount - framesToCopy) * wav.wfx.nBlockAlign);
+            std::memset(pData + framesToCopy * pcm.wfx.nBlockAlign, 0, (bufferFrameCount - framesToCopy) * pcm.wfx.nBlockAlign);
         }
         render->ReleaseBuffer(bufferFrameCount, 0);
     }
@@ -274,11 +423,11 @@ bool PlayParsedWavToDevice(
                 size_t remaining = totalFrames - frameOffset;
                 size_t toCopy = std::min<size_t>(avail, remaining);
                 if (toCopy > 0) {
-                    std::memcpy(buf, wav.pcmData + frameOffset * wav.wfx.nBlockAlign, toCopy * wav.wfx.nBlockAlign);
+                    std::memcpy(buf, pcm.pcmData + frameOffset * pcm.wfx.nBlockAlign, toCopy * pcm.wfx.nBlockAlign);
                     frameOffset += toCopy;
                 }
                 if (toCopy < avail) {
-                    std::memset(buf + toCopy * wav.wfx.nBlockAlign, 0, (avail - toCopy) * wav.wfx.nBlockAlign);
+                    std::memset(buf + toCopy * pcm.wfx.nBlockAlign, 0, (avail - toCopy) * pcm.wfx.nBlockAlign);
                 }
                 render->ReleaseBuffer(avail, 0);
             }
@@ -286,7 +435,6 @@ bool PlayParsedWavToDevice(
                 draining = true;
             }
         } else if (draining) {
-            // Feed silence until remaining real audio frames have finished playing
             if (avail > 0) {
                 BYTE* buf = nullptr;
                 if (SUCCEEDED(render->GetBuffer(avail, &buf))) {
@@ -415,14 +563,12 @@ std::wstring ResolveTargetDeviceId(const std::wstring& preferredId, const std::w
             }
         }
     }
-    // Auto mode: prefer virtual audio cable first
     for (const auto& d : devices) {
         if (d.isVirtualCable) {
             if (resolvedNameOut) *resolvedNameOut = d.name;
             return d.id;
         }
     }
-    // Fallback to default device
     for (const auto& d : devices) {
         if (d.isDefault) {
             if (resolvedNameOut) *resolvedNameOut = d.name;
@@ -433,15 +579,22 @@ std::wstring ResolveTargetDeviceId(const std::wstring& preferredId, const std::w
     return {};
 }
 
-bool PlayWavBytes(
-    const std::vector<uint8_t>& wavData,
+bool PlayAudioBytes(
+    const std::vector<uint8_t>& audioData,
     const std::wstring& targetDeviceId,
     bool localMonitor,
     const std::atomic<bool>& cancelFlag,
     std::wstring& errorOut) {
 
-    ParsedWav wav;
-    if (!ParseWav(wavData, wav, errorOut)) return false;
+    ParsedPcm pcm;
+    std::vector<uint8_t> decodedStorage;
+    if (!TryParsePcmWav(audioData, pcm)) {
+        if (!DecodeWithMediaFoundation(audioData, decodedStorage, pcm.wfx, errorOut)) {
+            return false;
+        }
+        pcm.pcmData = decodedStorage.data();
+        pcm.pcmSize = decodedStorage.size();
+    }
 
     std::wstring defaultId;
     if (localMonitor) {
@@ -453,14 +606,14 @@ bool PlayWavBytes(
 
     bool needSecondStream = localMonitor && !targetDeviceId.empty() && !defaultId.empty() && (targetDeviceId != defaultId);
     if (!needSecondStream) {
-        return PlayParsedWavToDevice(wav, targetDeviceId, cancelFlag, errorOut);
+        return PlayParsedPcmToDevice(pcm, targetDeviceId, cancelFlag, errorOut);
     }
 
     std::wstring monitorErr;
     std::thread monitorThread([&]() {
-        PlayParsedWavToDevice(wav, defaultId, cancelFlag, monitorErr);
+        PlayParsedPcmToDevice(pcm, defaultId, cancelFlag, monitorErr);
     });
-    bool mainOk = PlayParsedWavToDevice(wav, targetDeviceId, cancelFlag, errorOut);
+    bool mainOk = PlayParsedPcmToDevice(pcm, targetDeviceId, cancelFlag, errorOut);
     monitorThread.join();
     return mainOk;
 }
