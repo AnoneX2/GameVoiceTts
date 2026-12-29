@@ -3,6 +3,7 @@
 
 #include <winhttp.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace gvt {
@@ -119,6 +120,13 @@ bool SendHttpsRequest(
     return true;
 }
 
+bool IsFreeFishModel(const std::wstring& model) {
+    constexpr wchar_t kSuffix[] = L"-free";
+    constexpr size_t kSuffixLen = 5;
+    if (model.size() < kSuffixLen) return false;
+    return _wcsicmp(model.c_str() + model.size() - kSuffixLen, kSuffix) == 0;
+}
+
 }  // namespace
 
 bool SynthesizeFishAudioWav(
@@ -136,19 +144,40 @@ bool SynthesizeFishAudioWav(
     std::string textUtf8 = WideToUtf8(text);
     std::string latencyUtf8 = WideToUtf8(cfg.latency.empty() ? L"balanced" : cfg.latency);
     std::string refIdUtf8 = WideToUtf8(ExtractVoiceId(cfg.referenceId));
-
-    char prosodyBuf[128];
-    std::snprintf(prosodyBuf, sizeof(prosodyBuf), "\"prosody\":{\"speed\":%.2f,\"volume\":%.1f}",
-        std::clamp(cfg.speed, 0.5, 2.0), std::clamp(cfg.volume, -15.0, 15.0));
+    std::wstring model = TrimWide(cfg.model);
+    if (model.empty()) model = L"s3-pro-free";
 
     std::string json = "{\"text\":\"" + JsonEscape(textUtf8) +
-        "\",\"format\":\"wav\",\"latency\":\"" + JsonEscape(latencyUtf8) + "\"," + prosodyBuf;
+        "\",\"format\":\"wav\",\"latency\":\"" + JsonEscape(latencyUtf8) + "\"";
+
+    // Fish Audio free models (e.g. s3-pro-free) reject custom prosody fields
+    // with HTTP 400; only send non-default speed/volume on non-free models.
+    if (!IsFreeFishModel(model)) {
+        double speed = std::clamp(cfg.speed, 0.5, 2.0);
+        double volume = std::clamp(cfg.volume, -15.0, 15.0);
+        bool sendSpeed = std::abs(speed - 1.0) >= 0.005;
+        bool sendVolume = std::abs(volume) >= 0.05;
+        if (sendSpeed || sendVolume) {
+            std::string prosody;
+            if (sendSpeed) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "\"speed\":%.2f", speed);
+                prosody += buf;
+            }
+            if (sendVolume) {
+                if (!prosody.empty()) prosody += ",";
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "\"volume\":%.1f", volume);
+                prosody += buf;
+            }
+            json += ",\"prosody\":{" + prosody + "}";
+        }
+    }
     if (!refIdUtf8.empty()) {
         json += ",\"reference_id\":\"" + JsonEscape(refIdUtf8) + "\"";
     }
     json += "}";
 
-    std::wstring model = cfg.model.empty() ? L"s3-pro-free" : cfg.model;
     std::wstring headers =
         L"Authorization: Bearer " + apiKey + L"\r\n" +
         L"Content-Type: application/json\r\n" +
