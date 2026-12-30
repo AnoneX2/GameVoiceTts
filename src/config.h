@@ -69,7 +69,7 @@ struct AppConfig {
     std::wstring provider = L"fish"; // one of kProviderOptions[].id
 
     // Fish Audio settings (preserved intact)
-    std::wstring model = L"s3-pro-free";
+    std::wstring model = L"s2.1-pro-free";
     std::wstring referenceId;
     std::wstring voiceName = L"默认音色";
     double speed = 1.0;                 // 0.5 ~ 2.0 (shared across all providers)

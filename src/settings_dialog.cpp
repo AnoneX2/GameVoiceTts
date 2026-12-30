@@ -355,7 +355,7 @@ AppConfig CollectFormConfig(SettingsState* st) {
 
     // Fish Audio fields
     c.model = TrimWide(GetControlText(GetDlgItem(st->hwnd, IDC_MODEL_COMBO)));
-    if (c.model.empty()) c.model = L"s3-pro-free";
+    if (c.model.empty()) c.model = L"s2.1-pro-free";
 
     int latIdx = (int)SendDlgItemMessageW(st->hwnd, IDC_LATENCY_COMBO, CB_GETCURSEL, 0, 0);
     c.latency = (latIdx == 1) ? L"normal" : L"balanced";
@@ -513,7 +513,7 @@ void CreateDialogControls(SettingsState* st) {
 
     addFish(MakeCtrl(st, L"STATIC", L"TTS 模型：", SS_LEFT, 0, 16, fy + 3, 104, 20, IDC_FISH_LBL_MODEL));
     HWND hModel = addFish(MakeCtrl(st, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, 122, fy, 196, 160, IDC_MODEL_COMBO));
-    const wchar_t* models[] = { L"s3-pro-free", L"s3-pro", L"s2.1-pro-free", L"s2.1-pro", L"s2-pro" };
+    const wchar_t* models[] = { L"s2.1-pro-free", L"s3-pro-free", L"s3-pro", L"s2.1-pro", L"s2-pro" };
     for (const auto* m : models) SendMessageW(hModel, CB_ADDSTRING, 0, (LPARAM)m);
     SetWindowTextW(hModel, st->cfg.model.c_str());
 

@@ -5,7 +5,7 @@
 - **极致轻量**：单文件 `GameVoiceTts.exe` 仅 **~425 KB**，零 .NET / VC++ 运行库依赖，后台私有内存仅 **~2–3 MB**、空闲 CPU 0%、零 DirectX/GPU 占用。
 - **专为全屏/无边框 FPS 游戏设计**：默认 `Alt+T` 全局呼出（可切换 `Ctrl+Alt+T` / `F8` / `F9` / `Alt+S` / `Ctrl+Shift+Space`），输入回车后立即隐藏并自动将焦点还给游戏窗口。
 - **多引擎一级直选（托盘 / 设置一键切换，各引擎独立保存配置与加密 API Key）**：
-  1. **Fish Audio**：完整保留内置音色库搜索（中文女声 / 中文男声 / 热门 / 我的音色）、常用音色一键切换、语速、音量增益、延迟模式与 `s3-pro-free` 等模型。
+  1. **Fish Audio**：完整保留内置音色库搜索（中文女声 / 中文男声 / 热门 / 我的音色）、常用音色一键切换、语速、音量增益、延迟模式与 `s2.1-pro-free` / `s3-pro-free` 等模型。
   2. **微软 Edge TTS（免费免 Key）**：原生 WinHTTP WebSocket 实现（内置 v2 `Sec-MS-GEC` 校验与自动时钟校准），开箱即用晓晓/云希/晓伊/云健/东北话/陕西话/粤语/英文等自然男女声，支持语速、音调、音量微调。
   3. **硅基流动 SiliconFlow（CosyVoice2）** / **OpenAI & One-API 兼容中转** / **MiniMax T2A v2** / **ElevenLabs** / **本地 TTS 网关（Kokoro/CosyVoice，免 Key）** / **自定义 HTTP 接口**：
      - 顶部下拉框直接选择即可自动加载对应配置，无需二次选模板；支持自定义 URL（`http://` / `https://`）、请求方式（`POST` / `GET`）、请求头与请求体模板（变量 `{{text}}`、`{{voice}}`、`{{model}}`、`{{speed}}`、`{{api_key}}`）。

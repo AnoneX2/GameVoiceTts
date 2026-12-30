@@ -239,8 +239,8 @@ AppConfig LoadConfig() {
     cfg.provider = FindProviderOption(prov).id;
 
     // Fish Audio
-    cfg.model = TrimWide(ReadIniStr(ini, L"FishAudio", L"Model", L"s3-pro-free"));
-    if (cfg.model.empty()) cfg.model = L"s3-pro-free";
+    cfg.model = TrimWide(ReadIniStr(ini, L"FishAudio", L"Model", L"s2.1-pro-free"));
+    if (cfg.model.empty()) cfg.model = L"s2.1-pro-free";
 
     cfg.referenceId = TrimWide(ReadIniStr(ini, L"FishAudio", L"ReferenceId", L""));
     cfg.voiceName = TrimWide(ReadIniStr(ini, L"FishAudio", L"VoiceName", L"默认音色"));

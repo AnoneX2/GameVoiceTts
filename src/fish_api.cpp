@@ -145,7 +145,7 @@ bool SynthesizeFishAudioWav(
     std::string latencyUtf8 = WideToUtf8(cfg.latency.empty() ? L"balanced" : cfg.latency);
     std::string refIdUtf8 = WideToUtf8(ExtractVoiceId(cfg.referenceId));
     std::wstring model = TrimWide(cfg.model);
-    if (model.empty()) model = L"s3-pro-free";
+    if (model.empty()) model = L"s2.1-pro-free";
 
     std::string json = "{\"text\":\"" + JsonEscape(textUtf8) +
         "\",\"format\":\"wav\",\"latency\":\"" + JsonEscape(latencyUtf8) + "\"";
